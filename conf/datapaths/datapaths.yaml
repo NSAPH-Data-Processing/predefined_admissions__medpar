@@ -1,0 +1,14 @@
+# General data paths structure  
+# If files are stored within the local copy of the repository, then use null
+# If stored elsewhere, use absolute or relative path (can also use symbolic links)
+
+name: null
+
+dirs:
+  input:
+    inpatient: null
+    denom: null 
+    geoboundaries: null
+    icd_codes: null
+  
+  output:
