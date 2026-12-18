@@ -1,0 +1,198 @@
+import os
+from hydra import compose, initialize_config_dir
+from omegaconf import OmegaConf
+
+config_dir = os.path.join(os.getcwd(), "conf")
+with initialize_config_dir(version_base=None, config_dir=config_dir):
+    cfg = compose(config_name="config")
+
+run_cfg = OmegaConf.to_container(cfg.run, resolve=True)
+
+outcomes = [config["outcome"]] if config.get("outcome") else run_cfg["outcomes"]
+years = [int(config["year"])] if config.get("year") else [int(y) for y in run_cfg["years"]]
+icdset_filter = [config["icdset"]] if config.get("icdset") else run_cfg.get("icdsets")
+criteria_filter = [config["inclusioncriteria"]] if config.get("inclusioncriteria") else run_cfg.get("inclusioncriteria")
+geoboundaries = [config["geoboundary"]] if config.get("geoboundary") else run_cfg["geoboundaries"]
+temporal_frequencies = [config["temporal_frequency"]] if config.get("temporal_frequency") else run_cfg["temporal_frequency"]
+
+output_root = cfg.datapaths.dirs.output
+
+admission_definitions = {}
+for outcome_name in outcomes:
+    outcome = OmegaConf.load(os.path.join("conf", "outcomes", f"{outcome_name}.yaml"))[outcome_name]
+    for icdset, icd_cfg in outcome.items():
+        if not icdset.startswith("icdset") or (icdset_filter and icdset not in icdset_filter):
+            continue
+        for inclusioncriteria, criteria_cfg in icd_cfg.items():
+            if not inclusioncriteria.startswith("inclusioncriteria") or (criteria_filter and inclusioncriteria not in criteria_filter):
+                continue
+            if criteria_cfg.get("exclude_readmissions_days") is not None:
+                continue
+            admission_definitions[(outcome_name, icdset, criteria_cfg["criteria_name"])] = inclusioncriteria
+
+print("\nSelected admission combinations:")
+for (outcome, icdset, criteria), inclusion in admission_definitions.items():
+    print(f"{outcome} | {icdset} | {inclusion} | {criteria}")
+
+print(f"\nTotal definitions: {len(admission_definitions)}")
+print(f"Years: {years}")
+print(f"Geographies: {geoboundaries}")
+print(f"Frequencies: {temporal_frequencies}")
+
+icdsets = sorted({x[1] for x in admission_definitions})
+criteria_names = sorted({x[2] for x in admission_definitions})
+
+wildcard_constraints:
+    icdset="|".join(icdsets),
+    criteria="|".join(criteria_names),
+    year="|".join(map(str, years))
+
+def admission_file(outcome, icdset, criteria, year):
+    return os.path.join(output_root, outcome, f"admissions_{icdset}_{criteria}_{year}.parquet")
+
+def counts_file(outcome, geo, freq, icdset, criteria, year):
+    return os.path.join(output_root, outcome, f"{geo}_{freq}", f"counts_{icdset}_{criteria}_{year}.parquet")
+
+def strat_counts_file(outcome, geo, freq, icdset, criteria, year):
+    prefix = "strat_counts" if freq == "yearly" else "strat_sparse_counts"
+    return os.path.join(output_root, outcome, f"{geo}_{freq}", f"{prefix}_{icdset}_{criteria}_{year}.parquet")
+
+all_targets = []
+for outcome, icdset, criteria in admission_definitions:
+    for year in years:
+        all_targets.append(admission_file(outcome, icdset, criteria, year))
+        for geo in geoboundaries:
+            for freq in temporal_frequencies:
+                all_targets += [counts_file(outcome, geo, freq, icdset, criteria, year), strat_counts_file(outcome, geo, freq, icdset, criteria, year)]
+
+rule all:
+    input:
+        all_targets
+
+
+rule get_admissions:
+    input:
+        lambda wc: f"{cfg.datapaths.dirs.input.admissions}/admissions_{wc.year}.parquet"
+    output:
+        os.path.join(output_root, "{outcome}", "admissions_{icdset}_{criteria}_{year}.parquet")
+    params:
+        inclusioncriteria=lambda wc: admission_definitions[(wc.outcome, wc.icdset, wc.criteria)]
+    log:
+        os.path.join(os.getcwd(), "logs", "rules", "{outcome}", "{icdset}", "{criteria}", "{year}", "get_admissions.log")
+    shell:
+        """
+        python src/get_admissions.py \
+            ++run.year={wildcards.year} \
+            ++run.predefined_admission={wildcards.outcome} \
+            ++run.icdset={wildcards.icdset} \
+            ++run.inclusioncriteria={params.inclusioncriteria} \
+            &> {log}
+        """
+
+rule county_counts:
+    input:
+        os.path.join(output_root, "{outcome}", "admissions_{icdset}_{criteria}_{year}.parquet")
+    output:
+        os.path.join(output_root, "{outcome}", "county_{freq}", "counts_{icdset}_{criteria}_{year}.parquet")
+    log:
+        os.path.join(os.getcwd(), "logs", "rules", "{outcome}", "{icdset}", "{criteria}", "{year}", "county_counts_{freq}.log")
+    shell:
+        """
+        python src/county_counts.py \
+            ++run.year={wildcards.year} \
+            ++run.temporal_frequency={wildcards.freq} \
+            ++run.predefined_admission={wildcards.outcome} \
+            ++run.icdset={wildcards.icdset} \
+            ++run.criteria_name={wildcards.criteria} \
+            &> {log}
+        """
+
+rule zcta_counts:
+    input:
+        os.path.join(output_root, "{outcome}", "admissions_{icdset}_{criteria}_{year}.parquet")
+    output:
+        os.path.join(output_root, "{outcome}", "zcta_{freq}", "counts_{icdset}_{criteria}_{year}.parquet")
+    log:
+        os.path.join(os.getcwd(), "logs", "rules", "{outcome}", "{icdset}", "{criteria}", "{year}", "zcta_counts_{freq}.log")
+    shell:
+        """
+        python src/zcta_counts.py \
+            ++run.year={wildcards.year} \
+            ++run.temporal_frequency={wildcards.freq} \
+            ++run.predefined_admission={wildcards.outcome} \
+            ++run.icdset={wildcards.icdset} \
+            ++run.criteria_name={wildcards.criteria} \
+            &> {log}
+        """
+
+rule county_strat_yearly:
+    input:
+        os.path.join(output_root, "{outcome}", "admissions_{icdset}_{criteria}_{year}.parquet")
+    output:
+        os.path.join(output_root, "{outcome}", "county_yearly", "strat_counts_{icdset}_{criteria}_{year}.parquet")
+    log:
+        os.path.join(os.getcwd(), "logs", "rules", "{outcome}", "{icdset}", "{criteria}", "{year}", "county_strat_yearly.log")
+    shell:
+        """
+        python src/county_strat_counts.py \
+            ++run.year={wildcards.year} \
+            ++run.temporal_frequency=yearly \
+            ++run.predefined_admission={wildcards.outcome} \
+            ++run.icdset={wildcards.icdset} \
+            ++run.criteria_name={wildcards.criteria} \
+            &> {log}
+        """
+
+rule county_strat_daily:
+    input:
+        os.path.join(output_root, "{outcome}", "admissions_{icdset}_{criteria}_{year}.parquet")
+    output:
+        os.path.join(output_root, "{outcome}", "county_daily", "strat_sparse_counts_{icdset}_{criteria}_{year}.parquet")
+    log:
+        os.path.join(os.getcwd(), "logs", "rules", "{outcome}", "{icdset}", "{criteria}", "{year}", "county_strat_daily.log")
+    shell:
+        """
+        python src/county_strat_counts.py \
+            ++run.year={wildcards.year} \
+            ++run.temporal_frequency=daily \
+            ++run.predefined_admission={wildcards.outcome} \
+            ++run.icdset={wildcards.icdset} \
+            ++run.criteria_name={wildcards.criteria} \
+            &> {log}
+        """
+
+rule zcta_strat_yearly:
+    input:
+        os.path.join(output_root, "{outcome}", "admissions_{icdset}_{criteria}_{year}.parquet")
+    output:
+        os.path.join(output_root, "{outcome}", "zcta_yearly", "strat_counts_{icdset}_{criteria}_{year}.parquet")
+    log:
+        os.path.join(os.getcwd(), "logs", "rules", "{outcome}", "{icdset}", "{criteria}", "{year}", "zcta_strat_yearly.log")
+    shell:
+        """
+        python src/zcta_strat_counts.py \
+            ++run.year={wildcards.year} \
+            ++run.temporal_frequency=yearly \
+            ++run.predefined_admission={wildcards.outcome} \
+            ++run.icdset={wildcards.icdset} \
+            ++run.criteria_name={wildcards.criteria} \
+            &> {log}
+        """
+
+rule zcta_strat_daily:
+    input:
+        os.path.join(output_root, "{outcome}", "admissions_{icdset}_{criteria}_{year}.parquet")
+    output:
+        os.path.join(output_root, "{outcome}", "zcta_daily", "strat_sparse_counts_{icdset}_{criteria}_{year}.parquet")
+    log:
+        os.path.join(os.getcwd(), "logs", "rules", "{outcome}", "{icdset}", "{criteria}", "{year}", "zcta_strat_daily.log")
+    shell:
+        """
+        python src/zcta_strat_counts.py \
+            ++run.year={wildcards.year} \
+            ++run.temporal_frequency=daily \
+            ++run.predefined_admission={wildcards.outcome} \
+            ++run.icdset={wildcards.icdset} \
+            ++run.criteria_name={wildcards.criteria} \
+            &> {log}
+        """

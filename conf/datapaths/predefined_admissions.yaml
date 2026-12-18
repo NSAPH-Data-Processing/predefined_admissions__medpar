@@ -1,0 +1,11 @@
+name: predefined_admissions
+
+dirs:
+  input:
+    admissions: null
+    denom: null
+    us_geoboundaries__census: null
+    icd_codes: null
+  
+  output: null
+

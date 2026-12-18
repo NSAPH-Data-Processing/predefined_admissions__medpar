@@ -1,0 +1,18 @@
+# icdspec.yaml is only for defining ICD code sets to extract
+# (icdset1, icdset2, etc.). 
+# Inclusion criteria are added manually to outcomes/<outcome>.yml 
+
+
+cvd: 
+  short_name: cvd
+  long_name: Cardiovascular Diseases
+  icdset2:
+    icd9_prefixes:
+      - range: [390, 459]
+    icd10_prefixes:
+      - range: [0, 99]
+        prefix: I
+        zfill: 2
+
+
+    
